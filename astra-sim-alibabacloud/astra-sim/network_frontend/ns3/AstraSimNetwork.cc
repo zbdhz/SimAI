@@ -84,6 +84,7 @@ public:
              << "\n";
       }
     }
+    WriteRdmaEgress();
     exit(0);
     return 0;
   }

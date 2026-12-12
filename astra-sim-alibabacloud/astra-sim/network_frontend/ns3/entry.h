@@ -350,6 +350,11 @@ void qp_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
           (Simulator::Now() - q->startTime).GetTimeStep(), standalone_fct);
   fflush(fout);
 
+  // Background QPs (cross-tenant flows) have no SimAI flow tag; the fct line
+  // above is the only record they need.
+  if (q->dport >= kBackgroundDportBase)
+    return;
+
   AstraSim::ncclFlowTag flowTag;
   uint64_t notify_size;
   {
@@ -389,6 +394,8 @@ void send_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
   AstraSim::ncclFlowTag flowTag;
   MockNcclLog* NcclLog = MockNcclLog::getInstance();
   NcclLog->writeLog(NcclLogLevel::DEBUG,"[Packet sent from NIC] send finish, src:  %d did:  %d port:  %d srcip  %d dstip  %d total bytes:  %llu at the tick:  %d",sid,did,q->sport,q->sip,q->dip,q->m_size,AstraSim::Sys::boostedTick());
+  if (q->dport >= kBackgroundDportBase)
+    return;
   uint64_t all_sent_chunksize;
   {
     #ifdef NS3_MTP

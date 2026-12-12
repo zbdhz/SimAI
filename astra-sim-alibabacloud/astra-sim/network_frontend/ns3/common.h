@@ -21,6 +21,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <time.h>
 #include <unordered_map>
 
@@ -83,6 +84,11 @@ int nic_total_pause_time =
 uint32_t ack_high_prio = 0;
 uint64_t link_down_time = 0;
 uint32_t link_down_A = 0, link_down_B = 0;
+// Background ("cross-tenant") flows: optional file of "src dst packets start_us"
+// lines. They are plain RDMA QPs outside SimAI's flow accounting, tagged by a
+// dport >= kBackgroundDportBase so the completion callbacks can ignore them.
+std::string background_file;
+const uint16_t kBackgroundDportBase = 65000;
 
 uint32_t enable_trace = 1;
 
@@ -110,6 +116,90 @@ unordered_map<uint64_t, double> rate2pmax;
 std::ifstream topof, flowf, tracef;
 
 NodeContainer n;
+
+static bool rdma_lb_experiment = false;
+
+static void ConfigureRdmaLoadBalancing() {
+  const char* setting = std::getenv("SIMAI_RDMA_LB");
+  if (!setting)
+    return;
+
+  const std::string mode(setting);
+  NS_ABORT_MSG_IF(mode != "ecmp" && mode != "random-rr" && mode != "eecn-window" &&
+                  mode != "eecn-spatial" && mode != "eecn-spatiotemporal" && mode != "eecn-ewma",
+                  "SIMAI_RDMA_LB expects ecmp, random-rr, eecn-window, eecn-spatial, eecn-spatiotemporal or eecn-ewma");
+  NS_ABORT_MSG_IF(cc_mode != 1 || l2_ack_interval != 1 || l2_back_to_zero,
+                  "This RDMA load-balancing experiment requires DCQCN, "
+                  "L2_ACK_INTERVAL 1 and L2_BACK_TO_ZERO 0");
+  NS_ABORT_MSG_IF(packet_payload_size == 0, "PACKET_PAYLOAD_SIZE must be positive");
+
+  uint32_t seed = 1;
+  if (const char* setting_seed = std::getenv("SIMAI_RDMA_RR_SEED")) {
+    std::string value(setting_seed);
+    NS_ABORT_MSG_IF(value.empty() || value.size() > 10 ||
+                    value.find_first_not_of("0123456789") != std::string::npos,
+                    "SIMAI_RDMA_RR_SEED expects an unsigned 32-bit integer");
+    const uint64_t parsed = std::stoull(value);
+    NS_ABORT_MSG_IF(parsed > std::numeric_limits<uint32_t>::max(),
+                    "SIMAI_RDMA_RR_SEED exceeds the unsigned 32-bit range");
+    seed = static_cast<uint32_t>(parsed);
+  }
+
+  rdma_lb_experiment = true;
+  SwitchNode::GetTypeId();
+  RdmaHw::GetTypeId();
+  QbbNetDevice::GetTypeId();
+  Config::SetDefault("ns3::SwitchNode::RdmaRandomRoundRobin",
+                     BooleanValue(mode != "ecmp"));
+  const uint32_t eecnAblation = mode == "eecn-spatial" ? 1 : mode == "eecn-spatiotemporal" ? 2 : 0;
+  const bool useEwma = mode == "eecn-ewma";
+  Config::SetDefault("ns3::RdmaHw::EecnEnabled", BooleanValue(useEwma || mode == "eecn-window" || eecnAblation != 0));
+  Config::SetDefault("ns3::RdmaHw::EecnEwma", BooleanValue(useEwma));
+  Config::SetDefault("ns3::RdmaHw::EecnAblation", UintegerValue(eecnAblation));
+  if (const char* window = std::getenv("SIMAI_EECN_WINDOW_US")) {
+    const std::string value(window);
+    NS_ABORT_MSG_IF(value.empty() || value.size() > 7 ||
+                    value.find_first_not_of("0123456789") != std::string::npos,
+                    "SIMAI_EECN_WINDOW_US expects a positive integer");
+    const uint64_t ns = std::stoull(value) * 1000;
+    NS_ABORT_MSG_IF(ns == 0 || ns > std::numeric_limits<uint32_t>::max(),
+                    "SIMAI_EECN_WINDOW_US is out of range");
+    Config::SetDefault("ns3::RdmaHw::EecnWindowNs", UintegerValue(ns));
+  }
+  Config::SetDefault("ns3::SwitchNode::RdmaPayloadSize",
+                     UintegerValue(packet_payload_size));
+  Config::SetDefault("ns3::SwitchNode::RdmaRoundRobinSeed", UintegerValue(seed));
+  Config::SetDefault("ns3::SwitchNode::RdmaTrackEgress", BooleanValue(true));
+  Config::SetDefault("ns3::RdmaHw::RdmaReorderPackets", BooleanValue(true));
+  Config::SetDefault("ns3::QbbNetDevice::RdmaSeqSendComplete", BooleanValue(true));
+  std::cout << "[rdma-lb] mode=" << mode << " seed=" << seed << std::endl;
+}
+
+static void WriteRdmaEgress() {
+  if (!rdma_lb_experiment)
+    return;
+  FILE* output = fopen("rdma-egress.csv", "w");
+  NS_ABORT_MSG_IF(!output, "Cannot write rdma-egress.csv");
+  fputs("switch_id,port_id,packets,bytes,ecn_marked_packets\n", output);
+  uint64_t reordered = 0, gap_nacks = 0;
+  uint64_t weight_updates = 0, window_cc = 0;
+  for (auto node = n.Begin(); node != n.End(); ++node) {
+    if ((*node)->GetNodeType() == 1)
+      DynamicCast<SwitchNode>(*node)->PrintRdmaEgress(output);
+    else if ((*node)->GetNodeType() == 0) {
+      Ptr<RdmaHw> hw = (*node)->GetObject<RdmaDriver>()->m_rdma;
+      reordered += hw->GetRdmaReorderedPackets();
+      gap_nacks += hw->GetRdmaReorderNacks();
+      weight_updates += hw->GetEecnWeightUpdates();
+      window_cc += hw->GetEecnWindowCc();
+    }
+  }
+  NS_ABORT_MSG_IF(fclose(output) != 0, "Cannot finish rdma-egress.csv");
+  std::cout << "[rdma-lb] reordered_packets=" << reordered
+            << " gap_nacks=" << gap_nacks << std::endl;
+  std::cout << "[eecn] weight_updates=" << weight_updates
+            << " window_cc=" << window_cc << std::endl;
+}
 
 uint64_t nic_rate;
 
@@ -593,6 +683,8 @@ bool ReadConf(string network_topo,string network_conf) {
         conf >> pfc_output_file;
       } else if (key.compare("LINK_DOWN") == 0) {
         conf >> link_down_time >> link_down_A >> link_down_B;
+      } else if (key.compare("BACKGROUND_FILE") == 0) {
+        conf >> background_file;
       } else if (key.compare("ENABLE_TRACE") == 0) {
         conf >> enable_trace;
       } else if (key.compare("KMAX_MAP") == 0) {
@@ -666,6 +758,7 @@ bool ReadConf(string network_topo,string network_conf) {
 }
 
 void SetConfig() {
+  ConfigureRdmaLoadBalancing();
   bool dynamicth = use_dynamic_pfc_threshold;
 
   Config::SetDefault("ns3::QbbNetDevice::PauseTime", UintegerValue(pause_time));
@@ -689,6 +782,50 @@ void SetConfig() {
     printf("PINT bits: %d bytes: %d\n", Pint::get_n_bits(),
            Pint::get_n_bytes());
   }
+}
+
+// Launch cross-tenant background QPs described by BACKGROUND_FILE. Each line is
+// "src dst packets start_us"; a packet is one MTU-sized payload unit (1000 B,
+// the same chunk size every other QP uses), so a flow of N packets moves N kB.
+// Flows use dport >= kBackgroundDportBase, carry no SimAI callback, and are
+// excluded from the completion bookkeeping in qp_finish/send_finish.
+void StartBackgroundFlows(NodeContainer &n) {
+  if (background_file.empty())
+    return;
+  ifstream bg(background_file.c_str());
+  if (!bg.is_open()) {
+    fprintf(stderr, "BACKGROUND_FILE %s: cannot open\n", background_file.c_str());
+    exit(1);
+  }
+  // Format: src_node dst_node packets start_us [sport]. An explicit sport lets the
+  // caller pin the flow's 5-tuple ECMP hash to a chosen uplink.
+  uint32_t src, dst, packets, start_us, count = 0;
+  while (bg >> src >> dst >> packets >> start_us) {
+    if (src >= node_num || dst >= node_num) {
+      fprintf(stderr, "BACKGROUND_FILE: node out of range (%u -> %u)\n", src, dst);
+      exit(1);
+    }
+    uint16_t dport = kBackgroundDportBase + count;
+    uint16_t sport16 = 0;
+    std::string rest;
+    std::getline(bg, rest);
+    uint32_t sport = 0;
+    if (sscanf(rest.c_str(), "%u", &sport) == 1)
+      sport16 = sport;
+    else
+      sport16 = portNumber[src][dst]++;
+    // WriteSize is in bytes; BACKGROUND_FILE counts MTU-sized payload units.
+    uint64_t bytes = uint64_t(packets) * 1000;
+    RdmaClientHelper clientHelper(
+        3, serverAddress[src], serverAddress[dst], sport16, dport,
+        bytes, has_win ? (global_t == 1 ? maxBdp : pairBdp[n.Get(src)][n.Get(dst)]) : 0,
+        global_t == 1 ? maxRtt : pairRtt[src][dst], nullptr, nullptr, 0, src, dst);
+    ApplicationContainer apps = clientHelper.Install(n.Get(src));
+    // t=0 races with link-up; start no earlier than 1 us.
+    apps.Start(MicroSeconds(std::max(start_us, 1u)));
+    count++;
+  }
+  printf("[background] flows=%u file=%s\n", count, background_file.c_str());
 }
 
 void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_finish)(FILE *, Ptr<RdmaQueuePair>)) {
@@ -1031,5 +1168,7 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
                         &TakeDownLink, n, n.Get(link_down_A),
                         n.Get(link_down_B));
   }
+
+  StartBackgroundFlows(n);
 }
 #endif
