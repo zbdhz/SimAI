@@ -1065,13 +1065,13 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
     if (snode->GetNodeType() == 0 || snode->GetNodeType() == 2) {
       Ptr<Ipv4> ipv4 = snode->GetObject<Ipv4>();
       ipv4->AddInterface(d.Get(0));
-      ipv4->AddAddress(
+      if (!tokenNetwork || ipv4->GetNAddresses(1) == 0) ipv4->AddAddress(
           1, Ipv4InterfaceAddress(serverAddress[src], Ipv4Mask(0xff000000)));
     }
     if (dnode->GetNodeType() == 0 || dnode->GetNodeType() == 2) {
       Ptr<Ipv4> ipv4 = dnode->GetObject<Ipv4>();
       ipv4->AddInterface(d.Get(1));
-      ipv4->AddAddress(
+      if (!tokenNetwork || ipv4->GetNAddresses(1) == 0) ipv4->AddAddress(
           1, Ipv4InterfaceAddress(serverAddress[dst], Ipv4Mask(0xff000000)));
     }
 

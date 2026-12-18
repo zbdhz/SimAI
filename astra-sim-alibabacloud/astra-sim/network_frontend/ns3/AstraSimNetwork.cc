@@ -263,6 +263,7 @@ static int user_param_prase(int argc,char * argv[],struct user_param* user_param
   return 0 ;
 }
 
+#include "token_driver.h"
 int main(int argc, char *argv[]) {
   struct user_param user_param;
   MockNcclLog::set_log_name("SimAI.log");
@@ -270,6 +271,10 @@ int main(int argc, char *argv[]) {
   NcclLog->writeLog(NcclLogLevel::INFO," init SimAI.log ");
   if(user_param_prase(argc,argv,&user_param)){
     return 0;
+  }
+  if (const char* plan = std::getenv("SIMAI_TOKEN_PLAN")) {
+    try { return token::run(plan, user_param.network_topo, user_param.network_conf); }
+    catch (const std::exception& e) { std::cerr << "[token-a2av] INVALID " << e.what() << std::endl; return 1; }
   }
   #ifdef NS3_MTP
   MtpInterface::Enable(user_param.thread);
