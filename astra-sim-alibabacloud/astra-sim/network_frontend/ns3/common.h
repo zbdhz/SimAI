@@ -1131,6 +1131,9 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
                              ->GetDelay()
                              .GetTimeStep();
         uint32_t headroom = rate * delay / 8 / 1000000000 * 3;
+        // Under Token loads, propagation alone reserves less than one jumbo frame on access links.
+        // Charge four frame times to the same shared buffer for pause and serialization latency.
+        if (tokenNetwork) headroom += 4 * (packet_payload_size + 64);
         sw->m_mmu->ConfigHdrm(j, headroom);
         sw->m_mmu->pfc_a_shift[j] = shift;
         while (rate > nic_rate && sw->m_mmu->pfc_a_shift[j] > 0) {
@@ -1151,6 +1154,9 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
                              ->GetDelay()
                              .GetTimeStep();
         uint32_t headroom = rate * delay / 8 / 1000000000 * 3;
+        // Under Token loads, propagation alone reserves less than one jumbo frame on access links.
+        // Charge four frame times to the same shared buffer for pause and serialization latency.
+        if (tokenNetwork) headroom += 4 * (packet_payload_size + 64);
         sw->m_mmu->ConfigHdrm(j, headroom);
         sw->m_mmu->pfc_a_shift[j] = shift;
         while (rate > nic_rate && sw->m_mmu->pfc_a_shift[j] > 0) {
