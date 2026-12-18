@@ -84,8 +84,13 @@ public:
              << "\n";
       }
     }
+    // Snapshot at the original SimAI boundary. Only background traffic may
+    // extend the run, including a later batch that has not started yet.
     WriteRdmaEgress();
-    exit(0);
+    if (background_planned)
+      ReportBackground("foreground");
+    foreground_finished = true;
+    CheckExperimentFinished();
     return 0;
   }
   double sim_time_resolution() { return 0; }

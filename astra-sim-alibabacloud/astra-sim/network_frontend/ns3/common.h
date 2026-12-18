@@ -89,6 +89,11 @@ uint32_t link_down_A = 0, link_down_B = 0;
 // dport >= kBackgroundDportBase so the completion callbacks can ignore them.
 std::string background_file;
 const uint16_t kBackgroundDportBase = 65000;
+uint32_t background_planned = 0;
+uint64_t background_bytes = 0;
+uint32_t background_sample_us = 0;
+std::atomic<uint32_t> background_finished{0};
+std::atomic<bool> foreground_finished{false};
 
 uint32_t enable_trace = 1;
 
@@ -125,9 +130,40 @@ static void ConfigureRdmaLoadBalancing() {
     return;
 
   const std::string mode(setting);
+  RdmaHw::GetTypeId();
+  uint32_t joint = mode == "eecn-joint" ? EecnJointPolicy::Adaptive :
+                   mode == "eecn-joint-lb" ? EecnJointPolicy::RoutingOnly : EecnJointPolicy::Disabled;
+  if (mode == "ecn-hold" || mode == "ecn-arrival" || mode == "ecn-verify") {
+    joint = mode == "ecn-verify" ? EecnJointPolicy::Verify :
+            mode == "ecn-arrival" ? EecnJointPolicy::Arrival : EecnJointPolicy::Hold;
+    Config::SetDefault("ns3::RdmaHw::FixedDecreaseScale", DoubleValue(0.25));
+  }
+  if (mode == "ecn-persist" || mode == "ecn-hard" || mode == "ecn-duration" || mode == "ecn-span") {
+    joint = mode == "ecn-span" ? EecnJointPolicy::Span :
+            mode == "ecn-duration" ? EecnJointPolicy::Duration :
+            mode == "ecn-persist" ? EecnJointPolicy::Persistent : EecnJointPolicy::Hard;
+    Config::SetDefault("ns3::RdmaHw::FixedDecreaseScale", DoubleValue(0.25));
+  }
+  for (unsigned pct : {25u, 50u, 75u, 100u}) {
+    if (mode == "ecn-fixed-" + std::to_string(pct) || mode == "ecn-gated-" + std::to_string(pct)) {
+      joint = mode.find("ecn-fixed-") == 0 ? EecnJointPolicy::Fixed : EecnJointPolicy::Gated;
+      Config::SetDefault("ns3::RdmaHw::FixedDecreaseScale", DoubleValue(pct / 100.0));
+      break;
+    }
+  }
   NS_ABORT_MSG_IF(mode != "ecmp" && mode != "random-rr" && mode != "eecn-window" &&
-                  mode != "eecn-spatial" && mode != "eecn-spatiotemporal" && mode != "eecn-ewma",
-                  "SIMAI_RDMA_LB expects ecmp, random-rr, eecn-window, eecn-spatial, eecn-spatiotemporal or eecn-ewma");
+                  mode != "eecn-spatial" && mode != "eecn-spatiotemporal" && mode != "eecn-ewma" && !joint,
+                  "SIMAI_RDMA_LB expects ecmp, random-rr, eecn-window, eecn-spatial, "
+                  "eecn-spatiotemporal, eecn-ewma, eecn-joint-lb, eecn-joint, "
+                  "ecn-fixed-{25,50,75,100}, ecn-gated-{25,50,75,100}, ecn-persist, ecn-hard, ecn-span, "
+                  "ecn-duration, ecn-hold, ecn-arrival or ecn-verify");
+  if (const char* stride = std::getenv("SIMAI_ECN_ACK_STRIDE")) {
+    const std::string value(stride);
+    NS_ABORT_MSG_IF(!joint || (value != "1" && value != "2" && value != "4"),
+                    "SIMAI_ECN_ACK_STRIDE requires a joint policy and 1, 2 or 4");
+    Config::SetDefault("ns3::RdmaHw::TemporalStride", UintegerValue(std::stoul(value)));
+    std::cout << "[ecn-sampling] stride=" << value << std::endl;
+  }
   NS_ABORT_MSG_IF(cc_mode != 1 || l2_ack_interval != 1 || l2_back_to_zero,
                   "This RDMA load-balancing experiment requires DCQCN, "
                   "L2_ACK_INTERVAL 1 and L2_BACK_TO_ZERO 0");
@@ -147,13 +183,13 @@ static void ConfigureRdmaLoadBalancing() {
 
   rdma_lb_experiment = true;
   SwitchNode::GetTypeId();
-  RdmaHw::GetTypeId();
   QbbNetDevice::GetTypeId();
   Config::SetDefault("ns3::SwitchNode::RdmaRandomRoundRobin",
                      BooleanValue(mode != "ecmp"));
   const uint32_t eecnAblation = mode == "eecn-spatial" ? 1 : mode == "eecn-spatiotemporal" ? 2 : 0;
   const bool useEwma = mode == "eecn-ewma";
-  Config::SetDefault("ns3::RdmaHw::EecnEnabled", BooleanValue(useEwma || mode == "eecn-window" || eecnAblation != 0));
+  Config::SetDefault("ns3::RdmaHw::EecnEnabled", BooleanValue(joint || useEwma || mode == "eecn-window" || eecnAblation != 0));
+  Config::SetDefault("ns3::RdmaHw::EecnJoint", UintegerValue(joint));
   Config::SetDefault("ns3::RdmaHw::EecnEwma", BooleanValue(useEwma));
   Config::SetDefault("ns3::RdmaHw::EecnAblation", UintegerValue(eecnAblation));
   if (const char* window = std::getenv("SIMAI_EECN_WINDOW_US")) {
@@ -182,7 +218,9 @@ static void WriteRdmaEgress() {
   NS_ABORT_MSG_IF(!output, "Cannot write rdma-egress.csv");
   fputs("switch_id,port_id,packets,bytes,ecn_marked_packets\n", output);
   uint64_t reordered = 0, gap_nacks = 0;
-  uint64_t weight_updates = 0, window_cc = 0;
+  uint64_t weight_updates = 0, window_cc = 0, strong_cuts = 0;
+  RdmaHw::TemporalStats temporal;
+  uint64_t tx_bytes = 0, decrease_checks = 0, scaled_decreases = 0;
   for (auto node = n.Begin(); node != n.End(); ++node) {
     if ((*node)->GetNodeType() == 1)
       DynamicCast<SwitchNode>(*node)->PrintRdmaEgress(output);
@@ -191,7 +229,21 @@ static void WriteRdmaEgress() {
       reordered += hw->GetRdmaReorderedPackets();
       gap_nacks += hw->GetRdmaReorderNacks();
       weight_updates += hw->GetEecnWeightUpdates();
+      strong_cuts += hw->GetStrongPathCuts();
+      const auto& t = hw->GetTemporalStats();
+      temporal.opportunities += t.opportunities;
+      temporal.triples += t.triples;
+      temporal.threeCe += t.threeCe;
+      temporal.spaced += t.spaced;
+      temporal.both += t.both;
+      temporal.started += t.started;
+      temporal.delayed += t.delayed;
+      temporal.accepted += t.accepted;
+      temporal.enough += t.enough;
       window_cc += hw->GetEecnWindowCc();
+      tx_bytes += hw->GetForegroundTxBytes();
+      decrease_checks += hw->GetForegroundDecreaseChecks();
+      scaled_decreases += hw->GetJointScaledDecreases();
     }
   }
   NS_ABORT_MSG_IF(fclose(output) != 0, "Cannot finish rdma-egress.csv");
@@ -199,6 +251,14 @@ static void WriteRdmaEgress() {
             << " gap_nacks=" << gap_nacks << std::endl;
   std::cout << "[eecn] weight_updates=" << weight_updates
             << " window_cc=" << window_cc << std::endl;
+  std::cout << "[rdma-foreground] tx_bytes=" << tx_bytes << " decrease_checks=" << decrease_checks
+            << " scaled_decreases=" << scaled_decreases << std::endl;
+  std::cout << "[ecn-routing] strong_cuts=" << strong_cuts << std::endl;
+  std::cout << "[ecn-temporal] opportunities=" << temporal.opportunities
+            << " triples=" << temporal.triples << " three_ce=" << temporal.threeCe
+            << " spaced=" << temporal.spaced << " both=" << temporal.both << std::endl;
+  std::cout << "[ecn-trials] started=" << temporal.started << " delayed=" << temporal.delayed
+            << " accepted=" << temporal.accepted << " enough=" << temporal.enough << std::endl;
 }
 
 uint64_t nic_rate;
@@ -218,6 +278,43 @@ struct Interface {
   Interface() : idx(0), up(false) {}
 };
 map<Ptr<Node>, map<Ptr<Node>, Interface>> nbr2if;
+
+// Test fixture only. Change serialization on the directed switch egress,
+// leaving routing, reverse ACK traffic and the original queue thresholds intact.
+static void SetPulseRate(Ptr<QbbNetDevice> dev, uint32_t dst, DataRate rate) {
+  dev->SetDataRate(rate);
+  std::cout << "[ecn-pulse] ns=" << Simulator::Now().GetNanoSeconds()
+            << " src=" << dev->GetNode()->GetId() << " dst=" << dst
+            << " bps=" << dev->GetDataRate().GetBitRate() << std::endl;
+}
+
+static void ScheduleEcnPulse() {
+  const char* value = std::getenv("SIMAI_ECN_PULSE");
+  if (!value || !rdma_lb_experiment)
+    return;
+  std::istringstream input(value);
+  uint32_t dst, start, duration, gbps;
+  std::string extra;
+  NS_ABORT_MSG_IF(!(input >> dst >> start >> duration >> gbps) || (input >> extra) ||
+                  dst >= n.GetN() || n.Get(dst)->GetNodeType() != 1 ||
+                  start > 1000000 || !duration || duration > 1000000 || !gbps,
+                  "SIMAI_ECN_PULSE expects spine_id start_us duration_us rate_gbps");
+  const DataRate reduced(uint64_t(gbps) * 1000000000);
+  unsigned links = 0;
+  for (const auto& item : nbr2if) {
+    auto src = item.first;
+    const auto edge = item.second.find(n.Get(dst));
+    if (src->GetNodeType() != 1 || edge == item.second.end())
+      continue;
+    auto dev = DynamicCast<QbbNetDevice>(src->GetDevice(edge->second.idx));
+    const DataRate original = dev->GetDataRate();
+    NS_ABORT_MSG_IF(reduced >= original, "Pulse must reduce link capacity");
+    Simulator::ScheduleWithContext(src->GetId(), MicroSeconds(start), &SetPulseRate, dev, dst, reduced);
+    Simulator::ScheduleWithContext(src->GetId(), MicroSeconds(start + duration), &SetPulseRate, dev, dst, original);
+    ++links;
+  }
+  NS_ABORT_MSG_IF(!links, "Pulse destination has no incoming switch links");
+}
 map<Ptr<Node>, map<Ptr<Node>, vector<Ptr<Node>>>> nextHop;
 map<Ptr<Node>, map<Ptr<Node>, uint64_t>> pairDelay;
 map<Ptr<Node>, map<Ptr<Node>, uint64_t>> pairTxDelay;
@@ -685,6 +782,8 @@ bool ReadConf(string network_topo,string network_conf) {
         conf >> link_down_time >> link_down_A >> link_down_B;
       } else if (key.compare("BACKGROUND_FILE") == 0) {
         conf >> background_file;
+      } else if (key == "BACKGROUND_SAMPLE_US") {
+        conf >> background_sample_us;
       } else if (key.compare("ENABLE_TRACE") == 0) {
         conf >> enable_trace;
       } else if (key.compare("KMAX_MAP") == 0) {
@@ -784,11 +883,38 @@ void SetConfig() {
   }
 }
 
-// Launch cross-tenant background QPs described by BACKGROUND_FILE. Each line is
-// "src dst packets start_us"; a packet is one MTU-sized payload unit (1000 B,
-// the same chunk size every other QP uses), so a flow of N packets moves N kB.
-// Flows use dport >= kBackgroundDportBase, carry no SimAI callback, and are
-// excluded from the completion bookkeeping in qp_finish/send_finish.
+// Count cumulative ACK advances, including partially completed QPs. This is
+// sender-visible goodput, independent of duplicate transmissions or ACKs.
+static void ReportBackground(const char* event) {
+  uint64_t acked = 0, sent = 0;
+  for (auto it = n.Begin(); it != n.End(); ++it) {
+    if ((*it)->GetNodeType() != 0)
+      continue;
+    Ptr<RdmaHw> hw = (*it)->GetObject<RdmaDriver>()->m_rdma;
+    acked += hw->GetBackgroundAckBytes();
+    sent += hw->GetBackgroundTxBytes();
+  }
+  NS_ABORT_MSG_IF(acked > background_bytes, "Background ACK accounting overflow");
+  std::cout << "[background-" << event << "] time_ns=" << Simulator::Now().GetNanoSeconds()
+            << " planned=" << background_planned << " completed=" << background_finished.load()
+            << " acked=" << acked << " remaining=" << background_bytes - acked
+            << " tx=" << sent << std::endl;
+}
+
+static void CheckExperimentFinished() {
+  if (!foreground_finished || background_finished != background_planned)
+    return;
+  if (background_planned)
+    ReportBackground("complete");
+  exit(0);
+}
+
+static void BackgroundDeadline() {
+  ReportBackground("timeout");
+  exit(2);
+}
+
+// Each input unit is 1000 B regardless of the RDMA payload MTU.
 void StartBackgroundFlows(NodeContainer &n) {
   if (background_file.empty())
     return;
@@ -805,6 +931,8 @@ void StartBackgroundFlows(NodeContainer &n) {
       fprintf(stderr, "BACKGROUND_FILE: node out of range (%u -> %u)\n", src, dst);
       exit(1);
     }
+    NS_ABORT_MSG_IF(count > UINT16_MAX - kBackgroundDportBase || !packets,
+                    "Invalid background flow count or size");
     uint16_t dport = kBackgroundDportBase + count;
     uint16_t sport16 = 0;
     std::string rest;
@@ -814,8 +942,8 @@ void StartBackgroundFlows(NodeContainer &n) {
       sport16 = sport;
     else
       sport16 = portNumber[src][dst]++;
-    // WriteSize is in bytes; BACKGROUND_FILE counts MTU-sized payload units.
     uint64_t bytes = uint64_t(packets) * 1000;
+    background_bytes += bytes;
     RdmaClientHelper clientHelper(
         3, serverAddress[src], serverAddress[dst], sport16, dport,
         bytes, has_win ? (global_t == 1 ? maxBdp : pairBdp[n.Get(src)][n.Get(dst)]) : 0,
@@ -824,6 +952,12 @@ void StartBackgroundFlows(NodeContainer &n) {
     // t=0 races with link-up; start no earlier than 1 us.
     apps.Start(MicroSeconds(std::max(start_us, 1u)));
     count++;
+  }
+  background_planned = count;
+  if (count) {
+    if (background_sample_us)
+      Simulator::Schedule(MicroSeconds(background_sample_us), &ReportBackground, "sample");
+    Simulator::Schedule(Seconds(simulator_stop_time), &BackgroundDeadline);
   }
   printf("[background] flows=%u file=%s\n", count, background_file.c_str());
 }
@@ -975,6 +1109,7 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
                                     DynamicCast<QbbNetDevice>(d.Get(1))));
   }
 
+  ScheduleEcnPulse();
   nic_rate = get_nic_rate(n);
   for (uint32_t i = 0; i < node_num; i++) {
     if (n.Get(i)->GetNodeType() == 1) { 
