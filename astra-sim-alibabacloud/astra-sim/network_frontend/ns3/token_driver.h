@@ -25,12 +25,12 @@ void check(bool ok,const string& msg) {
 }
 map<string,string> cfg;
 int opt(const string& k) { return stoi(cfg.at(k)); }
-int G,H,P,K,B,R,roundId=-1,cap,windowSize,leafRanks;
+int G,H,P,K,B,roundId=-1,cap,windowSize,leafRanks;
 bool d1,dip,full,chunkVisible;
 string transport,policy,combine;
 Tick recordSize[2],roundStart;
 ifstream input;
-ofstream stages,chunks,events,results,planes,queues,recovery,resources;
+ofstream goodput,nicTime,stages,chunks,events,results,planes,queues,recovery,resources;
 struct Stage {
     Tick start=0,first=0,last=0,rx=0,ack=0,done=0,bytes=0,wire=0,control=0;
     int rank=-1;
@@ -54,7 +54,7 @@ const char* stageName[]={"D","C"};
 struct Block {
     int src,dst,stage,mode;
     vector<int> ids; // references into this round's immutable groups
-    Tick ready=0,post=0,first=0,last=0,rx=0,bytes=0,wire=0;
+    Tick progress=0,ready=0,post=0,first=0,last=0,rx=0,bytes=0,wire=0;
     int seq=0,index=0,plane=0,sport=0,txIf=0,rxIf=0,spine=-1,visible=0,hops=0;
 };
 struct Request {
@@ -84,6 +84,11 @@ vector<vector<Port>> ports;
 vector<vector<int>> nic;
 vector<vector<Load>> loads;
 map<tuple<Tick,int,int>,Queue> qstats;
+map<tuple<Tick,int,int>,Tick> ingress;
+map<tuple<Tick,int,int>,Tick> injection;
+map<tuple<Tick,int,int>,Tick> hot;
+int hotRank;
+int binNs;
 vector<Request> requests;
 vector<int> sports;
 unordered_map<uint64_t,Block> live;
@@ -143,6 +148,9 @@ void onTx(Ptr<RdmaQueuePair> q,uint32_t i,uint32_t size) {
     s.wire+=size; b.txIf=i; b.wire+=size;
     auto &v=loads[b.stage*G+b.src][b.plane];
     v.wire+=size; v.packets++;
+    injection[{now()/binNs*binNs,b.stage,b.plane}]+=size;
+    if(full || b.src==0)
+        nicTime<<roundId<<','<<stageName[b.stage]<<','<<b.src<<','<<b.dst<<','<<b.plane<<','<<now()<<','<<q->m_max_rate.CalculateBytesTxTime(size).GetNanoSeconds()<<'\n';
 }
 void onRx(const CustomHeader& ch,uint32_t node,uint32_t i,uint32_t size) {
     if(ch.l3Prot==0x11){
@@ -157,6 +165,12 @@ void onRx(const CustomHeader& ch,uint32_t node,uint32_t i,uint32_t size) {
 }
 void prefix(const CustomHeader& ch,Tick bytes) {
     auto &b=packet(ch);
+    if(bytes>b.progress){
+        auto delta=bytes-b.progress;
+        ingress[{now()/binNs*binNs,b.stage,b.dst}]+=delta;
+        if(b.dst==hotRank) hot[{now()/binNs*binNs,b.stage,b.src}]+=delta;
+        b.progress=bytes;
+    }
     if(chunkVisible && bytes<b.bytes) return;
     while(b.visible<int(b.ids.size()) && bytes>=recordSize[b.stage]*(b.visible+1)){
         int j=b.ids[b.visible++];
@@ -182,13 +196,19 @@ int route(uint32_t node,const CustomHeader& ch,const vector<int>& hops) {
 }
 void queueEvent(uint32_t node,int i,uint32_t bytes,int src,bool ce) {
     auto &port=ports[node][i];
-    auto &q=qstats[{now()/1000*1000,node,i}];
+    auto &q=qstats[{now()/binNs*binNs,node,i}];
     if(src>=0){
         q.in+=bytes; port.depth+=bytes; q.peak=max(q.peak,port.depth); q.sources.insert(src);
     }else{
         check(port.depth>=bytes,"queue underflow");
         port.depth-=bytes; q.out+=bytes; q.ce+=ce;
-        q.busy+=(Tick(bytes)*8000000000ULL+port.rate-1)/port.rate;
+        Tick remaining=(Tick(bytes)*8000000000ULL+port.rate/2)/port.rate;
+        for(Tick t=now();remaining;){
+            auto length=min(remaining,binNs-t%binNs);
+            qstats[{t/binNs*binNs,node,i}].busy+=length;
+            t+=length;
+            remaining-=length;
+        }
     }
 }
 TokenNetworkHooks hooks={device,onTx,onRx,prefix,route,queueEvent};
@@ -267,6 +287,13 @@ void drain() {
             queues<<roundId<<','<<get<0>(kv.first)<<','<<get<1>(kv.first)<<','<<get<2>(kv.first)<<','<<q.in<<','<<q.out<<','<<q.busy
                   <<','<<q.peak<<','<<q.sources.size()<<','<<q.ce<<'\n';
         }
+        for(auto table:{&ingress,&injection,&hot}){
+            for(auto &kv:*table)
+                goodput<<roundId<<','<<get<0>(kv.first)<<','<<stageName[get<1>(kv.first)]<<','
+                       <<(table==&ingress?"rx_rank":table==&injection?"tx_plane":"hot_src")<<','
+                       <<get<2>(kv.first)<<','<<kv.second<<','<<hotRank<<'\n';
+            table->clear();
+        }
         qstats.clear(); resource("drained");
         if(roundId+1==opt("rounds")){
             string extra; check(!getline(input,extra),"extra route");
@@ -279,7 +306,7 @@ void beginRound(){
     tokens.clear();groups.clear();ranks.assign(G,Rank{});work.assign(G,0);
     loads.assign(2*G,vector<Load>(P));
     draining=false; finals=delivered=peakLive=0;
-    int sources=cfg.at("profile")[0]=='G'?1:G;
+    int sources=cfg.at("profile")[0]=='G' && cfg.at("profile")!="G3"?1:G;
     for(int a=0;a<sources;++a){
         vector<int> ids;
         for(int i=0;i<B;++i){
@@ -314,8 +341,13 @@ void beginRound(){
         }
         later(tokens[ids.front()].ready-opt("initial_ns"),[a,ids]{scan(a,ids);});
     }
+    vector<int> demand(G);
+    for(auto &g:groups) if(g.mode) ++demand[g.proxy];
+    hotRank=max_element(demand.begin(),demand.end())-demand.begin();
 }
 void files() {
+    goodput.open("windows.csv");goodput<<"round,t_ns,stage,kind,id,bytes,hot_rank\n";
+    nicTime.open("injection.csv");nicTime<<"round,stage,src,dst,plane,t_ns,duration_ns\n";
     input.open("routes.csv");string line;getline(input,line);
     stages.open("stages.csv"); stages<<"run_id,round,stage,start_ns,first_tx_ns,last_tx_ns,last_remote_rx_ns,ack_done_ns,done_ns,rank_last,unique_bytes,wire_bytes,original_tokens,ack_wire_bytes\n";
     chunks.open("chunks.csv");chunks<<"round,stage,src,dst,mode,request_seq,chunk_index,attempt,token_ids_ref,bytes,qp_slot,plane,actual_if,ready_ns,post_ns,first_tx_ns,last_tx_ns,rx_ns,ack_ns,status,dst_if,spine,sport,wire_bytes,hops\n";
@@ -330,7 +362,7 @@ int run(const char* plan,string topo,string conf) {
     ifstream f(plan);string line;
     while(getline(f,line)){auto pos=line.find('=');cfg[line.substr(0,pos)]=line.substr(pos+1);}
     G=opt("world_size");H=opt("ranks_per_server");K=opt("top_k");B=opt("tokens_per_rank");P=opt("planes");
-    leafRanks=opt("servers_per_leaf")*H; seed=opt("network_seed");
+    leafRanks=opt("servers_per_leaf")*H; seed=opt("network_seed");binNs=opt("bin_ns");
     policy=cfg.at("policy"); d1=cfg.at("dispatch")=="D1"; combine=cfg.at("combine");dip=cfg.at("routing")=="dip";
     transport=cfg.at("transport");chunkVisible=cfg.at("visibility")=="chunk";full=cfg.at("trace_level")=="full";
     cap=policy=="unlimited"?G*B:opt("chunk_cap_tokens");windowSize=opt("window_per_rank");

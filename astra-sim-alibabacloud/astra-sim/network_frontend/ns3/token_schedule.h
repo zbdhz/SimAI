@@ -88,6 +88,7 @@ void accept(int j) {
 bool remote(int j){ return j>=0 && groups[j].mode; }
 void reduce(int a) {
     auto &r=ranks[a]; r.scheduled=false;
+    // Stable equal-time ordering within each readiness class.
     while(!r.compute.empty()){
         auto best=r.compute.end();
         bool split=combine=="C0";
@@ -114,7 +115,10 @@ void reduce(int a) {
                 auto &g=groups[j];
                 trace(j,"flag",a,g.mask);
                 enqueue({a,tokens[g.id].src,1,g.mode,{j}});
-            }else accept(j);
+            }else{
+                trace(j,"local_done",a,groups[j].mask);
+                accept(j);
+            }
             compute(a);
         });
     }
