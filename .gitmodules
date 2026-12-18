@@ -1,7 +1,7 @@
 [submodule "SimCCL"]
 	path = SimCCL
 	url = https://github.com/zbdhz/SimCCL.git
-	branch = master
+	branch = pangu
 [submodule "aicb"]
 	path = aicb
 	url = https://github.com/aliyun/aicb
@@ -9,7 +9,7 @@
 [submodule "ns-3-alibabacloud"]
 	path = ns-3-alibabacloud
 	url = https://github.com/zbdhz/ns-3-alibabacloud.git
-	branch = simai-lab-baseline
+	branch = pangu
 [submodule "SimAI-CLEM"]
 	path = SimAI-CLEM
 	url = https://github.com/aliyun/SimAI-CLEM.git
