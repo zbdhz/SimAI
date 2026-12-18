@@ -962,6 +962,7 @@ void StartBackgroundFlows(NodeContainer &n) {
   printf("[background] flows=%u file=%s\n", count, background_file.c_str());
 }
 
+static std::vector<FILE*> tokenFiles;
 void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_finish)(FILE *, Ptr<RdmaQueuePair>)) {
 
   topof.open(topology_file.c_str());
@@ -1310,6 +1311,7 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
                         n.Get(link_down_B));
   }
 
-  StartBackgroundFlows(n);
+  if (tokenNetwork) tokenFiles={pfc_file,fct_output,send_output,trace_output};
+  else StartBackgroundFlows(n);
 }
 #endif
